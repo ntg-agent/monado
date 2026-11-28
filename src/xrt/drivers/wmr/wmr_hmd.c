@@ -2064,7 +2064,6 @@ wmr_hmd_setup_trackers(struct wmr_hmd *wh, struct xrt_slam_sinks *out_sinks, str
 		if (slam_sinks == NULL) {
 			// Don't fail device creation, fall back to 3DoF tracking instead
 			WMR_WARN(wh, "Unable to setup the SLAM tracker, falling back to 3DoF tracking");
-			slam_enabled = false;
 			wh->tracking.slam_enabled = false;
 			wh->slam_over_3dof = false;
 			wh->base.supported.orientation_tracking = true;
@@ -2122,7 +2121,7 @@ wmr_hmd_send_bt_control(struct wmr_hmd *wh, uint8_t msg, uint8_t controller_no)
 	uint8_t cmd[64] = {WMR_MS_HOLOLENS_MSG_BT_CONTROL, msg, controller_no};
 
 	os_mutex_lock(&wh->hid_lock);
-	int ret = os_hid_set_feature(wh->hid_hololens_sensors_dev, cmd, sizeof(cmd));
+	int ret = h_hid_set_feature(wh->hid_hololens_sensors_dev, cmd, sizeof(cmd));
 	os_mutex_unlock(&wh->hid_lock);
 
 	if (ret < 0) {
