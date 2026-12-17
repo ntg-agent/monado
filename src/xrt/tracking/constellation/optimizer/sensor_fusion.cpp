@@ -72,10 +72,23 @@ constructObservation(SensorFusion *fusion,
 	xrt_pose Tcv_world_cam = sample.Txr_world_cam.value();
 	math_pose_convert_from_opencv(&Tcv_world_cam, &Tcv_world_cam);
 
+	bool prefer_pnp_seed;
+	switch (device.solve_type) {
+	case T_CONSTELLATION_SOLVE_TYPE_BLOB_LABELS:
+	case T_CONSTELLATION_SOLVE_TYPE_LAST_KNOWN_POSE:
+	case T_CONSTELLATION_SOLVE_TYPE_SHALLOW_CORRESPONDENCE_SEARCH:
+	case T_CONSTELLATION_SOLVE_TYPE_DEEP_CORRESPONDENCE_SEARCH: prefer_pnp_seed = true; break;
+
+	case T_CONSTELLATION_SOLVE_TYPE_PREDICTED_PRIOR_TIGHT:
+	case T_CONSTELLATION_SOLVE_TYPE_PREDICTED_PRIOR_LOOSE:
+	default: prefer_pnp_seed = false; break;
+	}
+
 	out_observation = {
 	    .camera_idx = sample.camera_index,
 	    .Tcv_world_cam = Tcv_world_cam,
 	    .Tcv_cam_device_seed = device.found_pose->Tcv_cam_device,
+	    .prefer_pnp_seed = prefer_pnp_seed,
 	    .points2d = {},
 	    .points3d = {},
 	    .num_points = 0,
@@ -130,7 +143,8 @@ constexpr double kMaxSeedVelocityMetersPerSecond = 10.0;
 
 /*!
  * Longest IMU interval to propagate a position seed across, roughly how long until we can no longer trust the dead
- * reckoned position in favour of the PnP position.
+ * reckoned position in favour of the PnP position. Also used as the period to determine when a device is no longer
+ * being actively tracked instead of dead reckoned.
  */
 constexpr double kMaxSeedPositionPropagationSeconds = 0.5;
 
@@ -804,14 +818,10 @@ private:
 };
 
 /*!
- * The observation-derived world pose of the device at `keyframe`, or `std::nullopt` if the keyframe holds no
- * observation of it.
- *
- * Where several cameras of the mosaic saw the device, the one with the most blobs wins: its PnP seed is the
- * best-conditioned of the set, and averaging across cameras would need a rotation mean this has no use for elsewhere.
+ * Returns the device observation which is the best-conditioned PnP solve (has the most points).
  */
-std::optional<xrt_pose>
-observedDevicePoseLocked(const Keyframe &keyframe)
+const DeviceObservation *
+bestObservationLocked(const Keyframe &keyframe)
 {
 	const DeviceObservation *best = nullptr;
 
@@ -824,11 +834,24 @@ observedDevicePoseLocked(const Keyframe &keyframe)
 	}
 
 	if (best == nullptr) {
+		return nullptr;
+	}
+
+	return best;
+}
+
+/*!
+ * Returns the world-space position of a device observation.
+ */
+std::optional<xrt_pose>
+observedDevicePoseLocked(const DeviceObservation *obs)
+{
+	if (obs == nullptr) {
 		return std::nullopt;
 	}
 
 	xrt_pose Tcv_world_device;
-	math_pose_transform(&best->Tcv_world_cam, &best->Tcv_cam_device_seed, &Tcv_world_device);
+	math_pose_transform(&obs->Tcv_world_cam, &obs->Tcv_cam_device_seed, &Tcv_world_device);
 	return Tcv_world_device;
 }
 
@@ -860,8 +883,8 @@ seedVelocityLocked(const SensorFusion &fusion, uint32_t keyframe_age, const xrt_
 	for (uint32_t age = keyframe_age; age-- > 0;) {
 		const Keyframe &newer = fusion.keyframeLocked(age);
 
-		if (auto p = observedDevicePoseLocked(newer)) {
-			Tcv_world_device_newer = *p;
+		if (auto p = observedDevicePoseLocked(bestObservationLocked(newer))) {
+			Tcv_world_device_newer = p.value();
 
 			newer_timestamp_ns = newer.timestamp_ns;
 			have_neighbour = true;
@@ -872,8 +895,8 @@ seedVelocityLocked(const SensorFusion &fusion, uint32_t keyframe_age, const xrt_
 	for (uint32_t age = keyframe_age + 1; age < fusion.num_keyframes; age++) {
 		const Keyframe &older = fusion.keyframeLocked(age);
 
-		if (auto p = observedDevicePoseLocked(older)) {
-			Tcv_world_device_older = *p;
+		if (auto p = observedDevicePoseLocked(bestObservationLocked(older))) {
+			Tcv_world_device_older = p.value();
 
 			older_timestamp_ns = older.timestamp_ns;
 			have_neighbour = true;
@@ -1083,11 +1106,32 @@ integrateToTimestampHistory(const double world_gravity_mag,
 
 		Q_world_model = (Q_world_imu * Q_model_imu.conjugate()).normalized();
 
+		double dt_from_solve_time_s = time_ns_to_s(pose_ns - inout_solve.solve_time_ns);
+		bool tracked = dt_from_solve_time_s < kMaxSeedPositionPropagationSeconds;
+		bool position_valid = dt_from_solve_time_s < kMaxTimeBetweenKeyframesSeconds;
+
+		// These are always valid (we trust orientational dead reckoning)
+		int flags = XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
+		            XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT;
+
+		/*
+		 * After some amount of time, the position is no longer trustworthy, and neither is the velocity since
+		 * it is noisier and accumulates error faster.
+		 */
+		if (position_valid) {
+			flags |= XRT_SPACE_RELATION_POSITION_VALID_BIT;
+			flags |= XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT;
+		}
+		/*
+		 * After some amount of time, we can no longer consider the position strictly "tracked",
+		 * instead it is being dead-reckoned and "inferred", as the spec uses the word.
+		 */
+		if (tracked) {
+			flags |= XRT_SPACE_RELATION_POSITION_TRACKED_BIT;
+		}
+
 		xrt_space_relation relation = {
-		    .relation_flags = static_cast<xrt_space_relation_flags>(
-		        XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
-		        XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT | XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT |
-		        XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT),
+		    .relation_flags = static_cast<xrt_space_relation_flags>(flags),
 		    .pose = XRT_POSE_IDENTITY,
 		    .linear_velocity = XRT_VEC3_ZERO,
 		    .angular_velocity = XRT_VEC3_ZERO,
@@ -1406,7 +1450,9 @@ struct SensorFusionProblem
 
 	/*!
 	 * Seeds a keyframe's state and bias by IMU propagation from its
-	 * predecessor, falling back to PnP. Call oldest keyframe first.
+	 * predecessor, falling back to PnP if it's considered more trustworthy of a seed.
+	 *
+	 * Call oldest keyframe first.
 	 */
 	void
 	seedKeyframeLocked(SensorFusion &fusion,
@@ -1452,12 +1498,20 @@ struct SensorFusionProblem
 			return;
 		}
 
-		std::optional<xrt_pose> Tcv_world_model = observedDevicePoseLocked(fusion.keyframeLocked(keyframe_age));
+		const auto &keyframe = fusion.keyframeLocked(keyframe_age);
+
+		auto best_observation = bestObservationLocked(keyframe);
+		auto Tcv_world_model = observedDevicePoseLocked(best_observation);
 		if (Tcv_world_model.has_value()) {
 			const Vector3d velocity = seedVelocityLocked(fusion, keyframe_age, Tcv_world_model.value());
 
 			// PnP already gives the LED model pose.
 			PoseWithVelocity<double>(Tcv_world_model.value(), velocity).pack(keyframe_block.seedVec());
+		}
+
+		// Skip the IMU part if we're wanting to prefer the PnP seed here.
+		if (best_observation != nullptr && best_observation->prefer_pnp_seed) {
+			return;
 		}
 
 		// If we have an interval (almost always) and the right data parameters are seeded
@@ -3357,6 +3411,7 @@ SensorFusion::tickLocked(bool have_new_input)
 		}
 
 		this->device.latest_solve = DeviceSolveState{
+		    .solve_time_ns = keyframe.timestamp_ns,
 		    .time_ns = keyframe.timestamp_ns,
 		    .Tcv_world_device = keyframe.device.Tcv_world_device,
 		    .Qcv_world_device = keyframe.device.Qcv_world_device,
