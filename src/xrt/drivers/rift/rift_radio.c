@@ -13,6 +13,11 @@
 #include "util/u_var.h"
 #include "util/u_file.h"
 
+#include "math/m_api.h"
+#include "math/m_relation_history.h"
+#include "math/m_space.h"
+#include "math/m_vec3.h"
+
 #include "rift_internal.h"
 #include "rift_radio.h"
 #include "rift_usb.h"
@@ -31,33 +36,111 @@ rift_update_input(struct xrt_device *device, size_t index, union xrt_input_value
  * Rift Touch Controller device functions
  */
 
+static const struct xrt_pose RIFT_TOUCH_GRIP_OFFSET = {
+    .orientation = {0.5f, 0.0f, 0.0f, 0.866025f},
+    .position = {0.0f, -0.03f, 0.04f},
+};
+static const struct xrt_pose RIFT_TOUCH_AIM_OFFSET = {
+    .orientation = {0.0f, 0.0f, 0.0f, 1.0f},
+    .position = {0.0f, 0.0f, -0.055f},
+};
+
+static const struct xrt_pose RIFT_TOUCH_PALM_OFFSET_LEFT = {
+    .orientation = {-0.087156f, 0.0f, 0.0f, 0.996195f},
+    .position = {-0.01f, -0.03f, 0.055f},
+};
+static const struct xrt_pose RIFT_TOUCH_PALM_OFFSET_RIGHT = {
+    .orientation = {-0.087156f, 0.0f, 0.0f, 0.996195f},
+    .position = {0.01f, -0.03f, 0.055f},
+};
+
+/*!
+ * Gets the pose of the IMU, preferring the constellation tracker and falling back to 3dof if it has no pose.
+ */
+static void
+get_raw_pose(struct rift_touch_controller *controller,
+             bool use_constellation_poses,
+             timepoint_ns when_ns,
+             struct xrt_relation_chain *xrc)
+{
+	struct xrt_space_relation relation = XRT_SPACE_RELATION_ZERO;
+	if (use_constellation_poses) {
+		if (t_constellation_tracker_get_tracked_pose(controller->hmd->constellation_tracker,
+		                                             controller->input.constellation_device_id, when_ns,
+		                                             &relation) < 0) {
+			relation = (struct xrt_space_relation)XRT_SPACE_RELATION_ZERO;
+		}
+	}
+
+	// Fallback to 3dof
+	if (relation.relation_flags == 0) {
+		if (imu_fusion_get_prediction(controller->input.imu_fusion, (uint64_t)when_ns,
+		                              &relation.pose.orientation, &relation.angular_velocity) == 0) {
+			relation.relation_flags = XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
+			                          XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
+			                          XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT;
+		}
+	}
+
+	(*m_relation_chain_reserve(xrc)) = relation;
+}
+
 static xrt_result_t
 rift_touch_controller_get_tracked_pose(struct xrt_device *xdev,
                                        const enum xrt_input_name name,
                                        int64_t at_timestamp_ns,
                                        struct xrt_space_relation *out_relation)
 {
-	struct rift_touch_controller *controller = (struct rift_touch_controller *)xdev;
+	struct rift_touch_controller *controller = rift_touch_controller(xdev);
 
+	const struct xrt_pose *offset = NULL;
 	switch (name) {
-	case XRT_INPUT_TOUCH_GRIP_POSE:
-	case XRT_INPUT_TOUCH_AIM_POSE: {
-		struct xrt_space_relation relation = XRT_SPACE_RELATION_ZERO;
-
-		if (imu_fusion_get_prediction(controller->input.imu_fusion, (uint64_t)at_timestamp_ns,
-		                              &relation.pose.orientation, &relation.angular_velocity) == 0) {
-			relation.relation_flags = XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
-			                          XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
-			                          XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT;
-
-			(*out_relation) = relation;
-		}
+	case XRT_INPUT_TOUCH_GRIP_POSE: offset = &RIFT_TOUCH_GRIP_OFFSET; break;
+	case XRT_INPUT_TOUCH_AIM_POSE: offset = &RIFT_TOUCH_AIM_OFFSET; break;
+	case XRT_INPUT_GENERIC_PALM_POSE:
+		offset = controller->device_type == RIFT_RADIO_DEVICE_LEFT_TOUCH ? &RIFT_TOUCH_PALM_OFFSET_LEFT
+		                                                                 : &RIFT_TOUCH_PALM_OFFSET_RIGHT;
 		break;
-	}
 	default: return XRT_ERROR_INPUT_UNSUPPORTED;
 	}
 
+	os_mutex_lock(&controller->input.mutex);
+	bool use_constellation_poses = controller->input.use_constellation_poses;
+	struct xrt_pose T_imu_model = controller->input.T_imu_model;
+	os_mutex_unlock(&controller->input.mutex);
+
+	struct xrt_relation_chain xrc = {0};
+
+	// The tracked object is not held like a hand, so it is reported at the model origin
+	if (controller->device_type != RIFT_RADIO_DEVICE_TRACKED_OBJECT) {
+		m_relation_chain_push_pose(&xrc, offset);
+	}
+
+	if (use_constellation_poses) {
+		// Constellation poses are in IMU space
+		m_relation_chain_push_pose(&xrc, &T_imu_model);
+	}
+
+	get_raw_pose(controller, use_constellation_poses, at_timestamp_ns, &xrc);
+
+	struct xrt_space_relation relation;
+	m_relation_chain_resolve(&xrc, &relation);
+
+	if ((relation.relation_flags & XRT_SPACE_RELATION_ORIENTATION_VALID_BIT) != 0) {
+		// If we provide an orientation, make sure that it is normalized.
+		math_quat_normalize(&relation.pose.orientation);
+	}
+
+	*out_relation = relation;
 	return XRT_SUCCESS;
+}
+
+static void
+rift_touch_controller_constellation_device_push_constellation_tracker_sample(
+    struct t_constellation_tracker_device *connection, struct t_constellation_tracker_sample *sample)
+{
+	(void)connection;
+	(void)sample;
 }
 
 static void
@@ -127,6 +210,15 @@ rift_touch_controller_set_output(struct xrt_device *xdev,
 		return XRT_ERROR_OUTPUT_UNSUPPORTED;
 	}
 
+	// A stop is zero amplitude: end any vibration instead of starting an empty pulse.
+	if (!(value->vibration.amplitude > 0.0f)) {
+		os_mutex_lock(&controller->input.mutex);
+		controller->input.haptic.end_time_ns = 0;
+		os_mutex_unlock(&controller->input.mutex);
+
+		return XRT_SUCCESS;
+	}
+
 	timepoint_ns now = os_monotonic_get_ns();
 	// Set the minimum time to 5ms to help guarantee we actually get a pulse of haptics
 	timepoint_ns end_time = now + MAX(value->vibration.duration_ns, U_TIME_1MS_IN_NS * 5);
@@ -137,7 +229,7 @@ rift_touch_controller_set_output(struct xrt_device *xdev,
 	os_mutex_lock(&controller->input.mutex);
 	controller->input.haptic.end_time_ns = end_time;
 	controller->input.haptic.high_freq = high_freq;
-	controller->input.haptic.amplitude = CLAMP(value->vibration.amplitude, 0.0f, 1.0f);
+	controller->input.haptic.amplitude = MIN(value->vibration.amplitude, 1.0f);
 	os_mutex_unlock(&controller->input.mutex);
 
 	return XRT_SUCCESS;
@@ -168,7 +260,14 @@ rift_touch_controller_get_battery_status(struct xrt_device *xdev,
 
 void
 rift_touch_controller_node_break_apart(struct xrt_frame_node *node)
-{}
+{
+	struct rift_touch_controller *controller = rift_touch_controller_from_node(node);
+
+	if (controller->input.use_constellation_poses) {
+		t_constellation_tracker_remove_device(controller->hmd->constellation_tracker,
+		                                      controller->input.constellation_device_id);
+	}
+}
 
 void
 rift_touch_controller_node_destroy(struct xrt_frame_node *node)
@@ -187,6 +286,10 @@ rift_touch_controller_node_destroy(struct xrt_frame_node *node)
 
 	if (controller->input.calibration.leds) {
 		free(controller->input.calibration.leds);
+	}
+
+	if (controller->input.calibration.tracker_led_model.leds) {
+		free(controller->input.calibration.tracker_led_model.leds);
 	}
 
 	if (controller->input.clock_tracker) {
@@ -386,6 +489,11 @@ rift_touch_controller_create(struct rift_hmd *hmd,
 	SET_INPUT(THUMB_PROXIMITY, true);
 #undef SET_INPUT
 
+	// Palm is not a Touch input, so it is not covered by SET_INPUT
+	controller->base.inputs[RIFT_TOUCH_CONTROLLER_INPUT_PALM_POSE].name = XRT_INPUT_GENERIC_PALM_POSE;
+	controller->base.inputs[RIFT_TOUCH_CONTROLLER_INPUT_PALM_POSE].active =
+	    device_type != RIFT_RADIO_DEVICE_TRACKED_OBJECT;
+
 	controller->base.outputs[0].name = XRT_OUTPUT_NAME_TOUCH_HAPTIC;
 
 	u_device_populate_function_pointers(&controller->base, rift_touch_controller_get_tracked_pose,
@@ -394,8 +502,12 @@ rift_touch_controller_create(struct rift_hmd *hmd,
 	controller->base.set_output = rift_touch_controller_set_output;
 	controller->base.get_battery_status = rift_touch_controller_get_battery_status;
 
+	controller->constellation_device.push_constellation_tracker_sample =
+	    rift_touch_controller_constellation_device_push_constellation_tracker_sample;
+
 	controller->base.supported.battery_status = true;
 	controller->base.supported.orientation_tracking = true;
+	controller->base.supported.position_tracking = true;
 
 	result = os_mutex_init(&controller->input.mutex);
 	if (result < 0) {
@@ -683,6 +795,7 @@ rift_touch_controller_calibration_hash_read_callback(void *user_data, uint16_t a
 			HMD_INFO(controller->hmd,
 			         "Calibration hash matches cached file for controller %d, loading from disk",
 			         controller->device_type);
+
 			if (rift_touch_calibration_parse(calibration_data + CALIBRATION_HASH_BYTE_LENGTH,
 			                                 file_size - CALIBRATION_HASH_BYTE_LENGTH,
 			                                 &controller->input.calibration)) {
@@ -831,13 +944,12 @@ rift_touch_controller_handle_radio_input_report(struct rift_hmd *hmd,
 	struct xrt_vec3 gyro;
 	struct xrt_vec3 accel;
 
-	// For controllers, we apply the rotation matrix first,
-	// and then add the provided factory offsets
+	// Factory calibration: subtract the bias in raw chip axes, then rotate/scale
+	math_vec3_subtract(&c->gyro_offset, &raw_gyro);
 	math_matrix_3x3_transform_vec3((struct xrt_matrix_3x3 *)&c->gyro_calibration, &raw_gyro, &gyro);
-	math_vec3_accum(&c->gyro_offset, &gyro);
 
+	math_vec3_subtract(&c->accel_offset, &raw_accel);
 	math_matrix_3x3_transform_vec3((struct xrt_matrix_3x3 *)&c->accel_calibration, &raw_accel, &accel);
-	math_vec3_accum(&c->accel_offset, &accel);
 
 	controller->input.device_remote_ns +=
 	    (timepoint_ns)(message.touch.timestamp - controller->input.last_device_remote_us) * U_TIME_1US_IN_NS;
@@ -897,7 +1009,13 @@ rift_touch_controller_handle_radio_input_report(struct rift_hmd *hmd,
 	imu_fusion_incorporate_gyros_and_accelerometer(controller->input.imu_fusion, imu_sample.timestamp_ns, &gyro,
 	                                               &gyro_variance, &accel, &accel_variance, NULL);
 
+	struct xrt_imu_sink *constellation_imu_sink = controller->input.constellation_imu_sink;
+
 	os_mutex_unlock(&controller->input.mutex);
+
+	if (constellation_imu_sink != NULL) {
+		xrt_sink_push_imu(constellation_imu_sink, &imu_sample);
+	}
 }
 
 int
@@ -962,8 +1080,7 @@ rift_radio_handle_read(struct rift_hmd *hmd)
 			struct rift_touch_controller *controller = hmd->radio_state.touch_controllers[touch_index];
 
 			if (controller == NULL) {
-				controller = hmd->radio_state.touch_controllers[touch_index] =
-				    rift_touch_controller_create(hmd, message.device_type, hmd->xfctx);
+				controller = rift_touch_controller_create(hmd, message.device_type, hmd->xfctx);
 
 				if (controller == NULL) {
 					HMD_ERROR(hmd, "Failed to create touch controller for device type %d",
@@ -975,6 +1092,7 @@ rift_radio_handle_read(struct rift_hmd *hmd)
 
 				os_mutex_lock(&hmd->device_mutex);
 				hmd->devices[hmd->device_count++] = &controller->base;
+				hmd->radio_state.touch_controllers[touch_index] = controller;
 				os_mutex_unlock(&hmd->device_mutex);
 			}
 
@@ -1028,37 +1146,38 @@ rift_radio_handle_read(struct rift_hmd *hmd)
 }
 
 static int
-rift_radio_set_touch_controller_haptics_sync(struct rift_hmd *hmd,
-                                             enum rift_radio_device_type device_type,
-                                             bool high_freq,
-                                             uint8_t amplitude)
+rift_radio_send_touch_controller_haptics_async_locked(
+    struct rift_hmd *hmd, struct rift_touch_controller *controller, bool enabled, bool high_freq, uint8_t amplitude)
 {
-	int result;
-	unsigned char buf[30] = {0};
-
-	// radio is already busy!
+	// Radio is already busy
 	if (hmd->radio_state.current_command != RIFT_RADIO_COMMAND_NONE) {
 		return -EBUSY;
 	}
 
-	if (amplitude != 0) {
+	unsigned char buf[30] = {0};
+
+	if (enabled) {
 		buf[high_freq ? 3 /* 320hz */ : 2 /* 160hz */] = 0xa0;
 
 		buf[6] = amplitude;
 	}
 
-	result = rift_send_radio_data(
-	    hmd, &(struct rift_radio_cmd_report){.a = 0x02, .b = 0x03, .c = (uint8_t)device_type}, buf, sizeof(buf));
-
+	int result = rift_send_radio_data(
+	    hmd, &(struct rift_radio_cmd_report){.a = 0x02, .b = 0x03, .c = (uint8_t)controller->device_type}, buf,
+	    sizeof(buf));
 	if (result < 0) {
+		HMD_ERROR(hmd, "Failed to send haptics command to device %d, reason %d", controller->device_type,
+		          result);
 		return result;
 	}
 
-	result = rift_get_radio_cmd_response(hmd, true, true);
-	if (result < 0) {
-		HMD_ERROR(hmd, "Failed to send haptics command to device %d, reason %d", device_type, result);
-		return result;
-	}
+	hmd->radio_state.current_command = RIFT_RADIO_COMMAND_SEND_HAPTICS;
+	hmd->radio_state.command_data.send_haptics = (struct rift_radio_command_data_send_haptics){
+	    .controller = controller,
+	    .enabled = enabled,
+	    .high_freq = high_freq,
+	    .amplitude = amplitude,
+	};
 
 	return 0;
 }
@@ -1066,7 +1185,6 @@ rift_radio_set_touch_controller_haptics_sync(struct rift_hmd *hmd,
 static int
 rift_radio_update_touch_haptics(struct rift_hmd *hmd, enum rift_radio_device_type device_type, timepoint_ns now)
 {
-	int result = 0;
 	size_t touch_index = rift_radio_device_type_to_touch_index(device_type);
 
 	struct rift_touch_controller *controller = hmd->radio_state.touch_controllers[touch_index];
@@ -1075,38 +1193,26 @@ rift_radio_update_touch_haptics(struct rift_hmd *hmd, enum rift_radio_device_typ
 		return 0;
 	}
 
-	// Haptic duration has elapsed, turn it off
-	if (now > controller->input.haptic.end_time_ns) {
-		if (controller->input.haptic.set_enabled) {
-			result = rift_radio_set_touch_controller_haptics_sync(hmd, device_type, false, 0);
-			if (result == 0) {
-				controller->input.haptic.set_enabled = false;
-				controller->input.haptic.set_amplitude = -1.0f;
-			}
+	os_mutex_lock(&controller->input.mutex);
+	const bool active = now <= controller->input.haptic.end_time_ns;
+	const bool high_freq = controller->input.haptic.high_freq;
+	const uint8_t amplitude = active ? (uint8_t)CLAMP(controller->input.haptic.amplitude * 255.0f, 0, 255) : 0;
+	os_mutex_unlock(&controller->input.mutex);
 
-			return result;
-		}
+	// Whether the moter is supposed to be enabled.
+	const bool enabled = amplitude != 0;
 
-		// no haptic needed
+	bool params_equal = (amplitude == controller->input.haptic.set_amplitude &&
+	                     high_freq == controller->input.haptic.set_high_freq);
+
+	// Skip requests that wouldn't change what the controller is doing, params only matter while enabled.
+	const bool unchanged = enabled == controller->input.haptic.set_enabled && (!enabled || params_equal);
+
+	if (unchanged) {
 		return 0;
 	}
 
-	if (controller->input.haptic.amplitude != controller->input.haptic.set_amplitude ||
-	    controller->input.haptic.high_freq != controller->input.haptic.set_high_freq) {
-		result = rift_radio_set_touch_controller_haptics_sync(
-		    hmd, device_type, controller->input.haptic.high_freq,
-		    CLAMP(controller->input.haptic.amplitude * 255.0f, 0, 255));
-
-		if (result == 0) {
-			controller->input.haptic.set_enabled = true;
-			controller->input.haptic.set_amplitude = controller->input.haptic.amplitude;
-			controller->input.haptic.set_high_freq = controller->input.haptic.high_freq;
-		}
-
-		return result;
-	}
-
-	return 0;
+	return rift_radio_send_touch_controller_haptics_async_locked(hmd, controller, enabled, high_freq, amplitude);
 }
 
 int
@@ -1159,6 +1265,8 @@ rift_radio_handle_command(struct rift_hmd *hmd)
 		case RIFT_RADIO_COMMAND_READ_SERIAL:
 			break; // @note this can be erroneous since the headset likes to send remote packets even when
 			       //       there's no remote sometimes
+		case RIFT_RADIO_COMMAND_SEND_HAPTICS:
+			break; // Retried every tick until it lands, so don't warn each time.
 		default:
 			HMD_WARN(hmd, "Timed out waiting for radio command response %d, cancelling request",
 			         hmd->radio_state.current_command);
@@ -1202,6 +1310,16 @@ rift_radio_handle_command(struct rift_hmd *hmd)
 
 		break;
 	}
+	case RIFT_RADIO_COMMAND_SEND_HAPTICS: {
+		struct rift_radio_command_data_send_haptics *data = &hmd->radio_state.command_data.send_haptics;
+
+		// Only recorded once it has landed, so a timed out command gets sent again.
+		data->controller->input.haptic.set_enabled = data->enabled;
+		data->controller->input.haptic.set_high_freq = data->high_freq;
+		data->controller->input.haptic.set_amplitude = data->amplitude;
+
+		break;
+	}
 	case RIFT_RADIO_COMMAND_READ_FLASH: {
 		struct rift_radio_command_data_read_flash *data = &hmd->radio_state.command_data.read_flash;
 
@@ -1222,6 +1340,58 @@ rift_radio_handle_command(struct rift_hmd *hmd)
 	}
 	default: break;
 	}
+
+	return 0;
+}
+
+int
+rift_radio_add_controller_to_constellation_tracker(struct rift_touch_controller *controller,
+                                                   struct t_constellation_tracker *tracker)
+{
+	os_mutex_lock(&controller->input.mutex);
+
+	// Already added, or we need to wait for the calibration to be read
+	if (controller->input.use_constellation_poses || !controller->input.calibration_read) {
+		os_mutex_unlock(&controller->input.mutex);
+		return 0;
+	}
+
+	struct t_constellation_tracker_device_params params = {
+	    .led_model = controller->input.calibration.tracker_led_model,
+	    .imu_sink = NULL,
+	    .fusion_params =
+	        {
+	            .imu_calibration = controller->input.calibration.imu_noise_calibration,
+	            .imu_orientation_anchor_rad = DEG_TO_RAD(1), // we trust the CV1 calibration a lot
+	        },
+	};
+
+	int ret = t_constellation_tracker_add_device(    //
+	    tracker,                                     //
+	    &params,                                     //
+	    &controller->constellation_device,           //
+	    &controller->input.constellation_device_id); //
+
+	if (ret < 0) {
+		os_mutex_unlock(&controller->input.mutex);
+
+		HMD_ERROR(controller->hmd, "Failed to add Rift Touch controller to constellation tracker, reason %d",
+		          ret);
+		return ret;
+	}
+
+	controller->input.constellation_imu_sink = params.imu_sink;
+
+	// The JSON model origin is the hand pose origin, and is offset from the IMU by the negated IMU position
+	controller->input.T_imu_model = (struct xrt_pose){
+	    .orientation = XRT_QUAT_IDENTITY,
+	    .position = m_vec3_mul_scalar(controller->input.calibration.T_model_imu, -1.0f),
+	};
+	controller->input.use_constellation_poses = true;
+
+	os_mutex_unlock(&controller->input.mutex);
+
+	controller->base.tracking_origin = t_constellation_tracker_get_tracking_origin(tracker);
 
 	return 0;
 }
