@@ -291,11 +291,13 @@ RerunContext::logKeyframeObservations(const CalibrationResult &result, const Key
 		if (observation == nullptr) {
 			/*
 			 * This camera did not see the device at this keyframe, so drop the previous keyframe's
-			 * observation instead of leaving it on screen. Nothing below these entities is logged
-			 * statically, since static data would shadow the clear.
+			 * observation instead of leaving it on screen. Clears are flat, so every entity logged below
+			 * has to be cleared on its own. None of them are logged statically, since static data would
+			 * shadow the clear.
 			 */
-			this->stream->log(observation_entity, rerun::Clear::RECURSIVE);
-			this->stream->log(matched_leds_entity, rerun::Clear::RECURSIVE);
+			this->stream->log(observation_entity, rerun::Clear::FLAT);
+			this->stream->log(observation_entity + "/axes", rerun::Clear::FLAT);
+			this->stream->log(matched_leds_entity, rerun::Clear::FLAT);
 			continue;
 		}
 
@@ -314,7 +316,7 @@ RerunContext::logKeyframeObservations(const CalibrationResult &result, const Key
 		std::vector<rerun::Position3D> led_positions;
 		led_positions.reserve(observation->num_points);
 		for (uint32_t i = 0; i < observation->num_points; i++) {
-			const xrt_vec3 &T_model_led = observation->points3d[i];
+			const xrt_vec3 &T_model_led = observation->points3d[i].position;
 
 			xrt_vec3 T_world_led;
 			math_quat_rotate_vec3(&Tcv_world_model.orientation, &T_model_led, &T_world_led);

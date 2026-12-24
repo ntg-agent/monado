@@ -52,6 +52,9 @@ using namespace xrt::tracking::constellation::optimizer;
 //! How many keyframes to keep in our sliding window.
 static constexpr uint32_t kSlidingWindowSize = 3;
 
+//! Keyframes solved since a reset before the solved IMU bias is kept across resets.
+static constexpr uint32_t kMinKeyframesForStoredImuBias = 100;
+
 /*!
  * How many newer keyframes have to pile up before a keyframe gets sealed and marginalized.
  */
@@ -87,7 +90,7 @@ struct DeviceObservation
 	//! 2D observations
 	std::array<xrt_vec2, XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE> points2d;
 	//! 3D model correspondences
-	std::array<xrt_vec3, XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE> points3d;
+	std::array<t_constellation_led_point, XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE> points3d;
 
 	uint32_t num_points;
 };
@@ -340,8 +343,11 @@ public: // Fields
 	 */
 	CovarianceRelationHistory keyframe_relation_history;
 
-	//! Pre-calibrated IMU parameters.
+	//! Pre-calibrated IMU parameters, the bias is updated by a long running fusion.
 	DeviceImuCalibration stored_imu_calibration;
+
+	//! Keyframes solved for this device since the last reset.
+	uint32_t num_solved_keyframes{0};
 
 	/*!
 	 * The preintegrated IMU samples between keyframes, as a ring running parallel to @ref
@@ -460,7 +466,7 @@ struct SnapshotObservation
 
 	uint32_t num_points;
 	std::array<xrt_vec2, XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE> points2d;
-	std::array<xrt_vec3, XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE> points3d;
+	std::array<t_constellation_led_point, XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE> points3d;
 };
 
 struct SnapshotKeyframe
@@ -663,6 +669,10 @@ private: // Methods
 	 */
 	bool
 	updateDisagreementLocked();
+
+	//! Keeps the latest solved IMU bias across resets, once the fusion has run long enough.
+	void
+	updateStoredImuBiasLocked();
 
 	//! Triggers the sensor fusion to reset it's state
 	void
