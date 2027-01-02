@@ -805,12 +805,17 @@ struct CameraObservationLed
 {
 	xrt_vec2 point2d;
 	t_constellation_led_point point3d;
+	double sigma_px;
 };
 
-//! The LEDs of an observation with `num_points`, `points2d` and `points3d`.
+/*!
+ * The LEDs of an observation with `num_points`, `points2d` and `points3d`.
+ *
+ * @param sigmas_px Noise of each LED's blob in pixels, @ref kBlobPositionSigmaPixels for all of them when empty.
+ */
 template <typename Observation>
 std::vector<CameraObservationLed>
-cameraObservationLeds(const Observation &observation)
+cameraObservationLeds(const Observation &observation, std::span<const float> sigmas_px = {})
 {
 	std::vector<CameraObservationLed> leds;
 	leds.reserve(observation.num_points);
@@ -819,6 +824,7 @@ cameraObservationLeds(const Observation &observation)
 		leds.push_back({
 		    .point2d = observation.points2d[i],
 		    .point3d = observation.points3d[i],
+		    .sigma_px = sigmas_px.empty() ? kBlobPositionSigmaPixels : sigmas_px[i],
 		});
 	}
 
@@ -855,7 +861,7 @@ computeCameraObservationResiduals(const camera_model &params,
 		    led.point3d,                            //
 		    residual);                              //
 
-		residual /= T(kBlobPositionSigmaPixels);
+		residual /= T(led.sigma_px);
 	}
 }
 

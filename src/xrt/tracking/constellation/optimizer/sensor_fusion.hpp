@@ -91,6 +91,8 @@ struct DeviceObservation
 	std::array<xrt_vec2, XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE> points2d;
 	//! 3D model correspondences
 	std::array<t_constellation_led_point, XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE> points3d;
+	//! Noise of each 2D observation, in pixels
+	std::array<float, XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE> sigmas_px;
 
 	uint32_t num_points;
 };
