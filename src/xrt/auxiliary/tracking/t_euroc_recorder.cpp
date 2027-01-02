@@ -538,18 +538,12 @@ euroc_recorder_receive_imu_sample(euroc_recorder *er, xrt_imu_sample *sample, ui
 		euroc_recorder_receive_imu_sample(er, sample, imu_id);                                                 \
 	}
 
-DEFINE_RECEIVE_IMU(0)
-DEFINE_RECEIVE_IMU(1)
-DEFINE_RECEIVE_IMU(2)
+XRT_TRACKING_FOR_EACH_IMU(DEFINE_RECEIVE_IMU)
 
-//! Be sure to define the same number of defined functions as
-//! XRT_TRACKING_MAX_IMUS and to add them to to euroc_recorder_receive_imu
-static void (*euroc_recorder_receive_imu[XRT_TRACKING_MAX_IMUS])(xrt_imu_sink *sink,
-                                                                 xrt_imu_sample *sample) = {
-    euroc_recorder_receive_imu0, //
-    euroc_recorder_receive_imu1, //
-    euroc_recorder_receive_imu2, //
-};
+#define USE_RECEIVE_IMU(imu_id) euroc_recorder_receive_imu##imu_id,
+
+static void (*euroc_recorder_receive_imu[XRT_TRACKING_MAX_IMUS])(xrt_imu_sink *sink, xrt_imu_sample *sample) = {
+    XRT_TRACKING_FOR_EACH_IMU(USE_RECEIVE_IMU)};
 
 extern "C" void
 euroc_recorder_receive_gt(xrt_pose_sink *sink, xrt_pose_sample *sample)

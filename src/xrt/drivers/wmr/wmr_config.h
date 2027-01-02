@@ -21,6 +21,9 @@
 #define WMR_HMD_IMU_INDEX 0
 #define WMR_LEFT_CTRL_IMU_INDEX 1
 #define WMR_RIGHT_CTRL_IMU_INDEX 2
+//! HMD and both controllers.
+#define WMR_IMU_COUNT 3
+#define WMR_FOR_EACH_IMU(_) _(0) _(1) _(2)
 
 /* Increase this number if anyone releases a controller with
  * more tracking LEDs */

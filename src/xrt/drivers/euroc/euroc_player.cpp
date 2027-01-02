@@ -668,7 +668,9 @@ euroc_player_preload(euroc_player *ep)
 		ep->base_ns = MIN(ep->base_ns, cam.samples.front().timestamp_ns);
 	}
 	for (auto &imu : ep->imus) {
-		ep->base_ns = MIN(ep->base_ns, imu.samples.front().timestamp_ns);
+		if (!imu.samples.empty()) {
+			ep->base_ns = MIN(ep->base_ns, imu.samples.front().timestamp_ns);
+		}
 	}
 	if (!ep->gt.samples.empty()) {
 		ep->base_ns = MIN(ep->base_ns, ep->gt.samples.front().timestamp_ns);
@@ -682,8 +684,10 @@ euroc_player_user_skip(euroc_player *ep)
 	float skip_first_s = 0;
 	if (ep->playback.skip_perc) {
 		float skip_percentage = ep->playback.skip_first;
-		timepoint_ns last_ts =
-		    MAX(ep->cams[0].samples.back().timestamp_ns, ep->imus[0].samples.back().timestamp_ns);
+		timepoint_ns last_ts = ep->cams[0].samples.back().timestamp_ns;
+		if (!ep->imus[0].samples.empty()) {
+			last_ts = MAX(last_ts, ep->imus[0].samples.back().timestamp_ns);
+		}
 		double dataset_length_s = time_ns_to_s(last_ts - ep->base_ns);
 		skip_first_s = dataset_length_s * skip_percentage / 100.0f;
 	} else {

@@ -10,6 +10,7 @@
 #pragma once
 
 #include "xrt/xrt_defines.h"
+#include "xrt/xrt_tracking.h"
 
 
 #ifdef __cplusplus
@@ -22,11 +23,11 @@ typedef int8_t t_constellation_led_id_it;
 #define XRT_CONSTELLATION_MAX_BLOBS_PER_FRAME 250
 /*!
  * The maximum amount of devices the constellation tracker is able to track at once.
- *
- * @note This value is dictated by the device bitmask in the sensor fusion, update that there when this is changed to
- *       another power of two.
  */
-#define XRT_CONSTELLATION_MAX_DEVICES 4
+#define XRT_CONSTELLATION_MAX_DEVICES 5
+
+static_assert(XRT_TRACKING_MAX_IMUS >= XRT_CONSTELLATION_MAX_DEVICES,
+              "The EuRoC recorder needs one IMU stream per constellation device");
 
 /*!
  * The maximum number of LEDs that a single device can have.

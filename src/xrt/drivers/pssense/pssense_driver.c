@@ -417,7 +417,8 @@ pssense_read_packet_data(struct pssense_device *pssense, uint8_t *buffer, size_t
 
 	if (ret < 0) {
 		PSSENSE_ERROR(pssense, "Failed to read device '%i'!", ret);
-		return ret;
+		// Yes this will error continuously if there's a disconnect, but we'll fix it with hotplug.
+		return -EAGAIN;
 	}
 
 	return ret;
@@ -655,7 +656,7 @@ pssense_handle_read(struct pssense_device *pssense)
 		struct pssense_usb_input_report data = {0};
 		if (ret != sizeof(data)) {
 			PSSENSE_ERROR(pssense, "Unexpected USB input report size %d (expected %zu)", ret, sizeof(data));
-			return -EINVAL;
+			return 0;
 		}
 
 		memcpy(&data, buf, sizeof(data));
@@ -667,7 +668,7 @@ pssense_handle_read(struct pssense_device *pssense)
 		if (ret != sizeof(data)) {
 			PSSENSE_ERROR(pssense, "Unexpected Bluetooth input report size %d (expected %zu)", ret,
 			              sizeof(data));
-			return -EINVAL;
+			return 0;
 		}
 
 		memcpy(&data, buf, sizeof(data));
@@ -679,7 +680,7 @@ pssense_handle_read(struct pssense_device *pssense)
 		if (crc != expected_crc) {
 			PSSENSE_WARN(pssense, "CRC mismatch; skipping input. Expected %08X but got %08X", expected_crc,
 			             crc);
-			return -EINVAL;
+			return 0;
 		}
 
 		return pssense_handle_packet(pssense, recv_time_ns, &data.common);
@@ -879,7 +880,8 @@ pssense_run_thread(void *ptr)
 
 			if (now >= next_output_ns) {
 				os_thread_helper_lock(&pssense->controller_thread);
-				result = pssense_send_output_report_locked(pssense);
+				// Send errors may be transient, they're logged so keep going.
+				(void)pssense_send_output_report_locked(pssense);
 				os_thread_helper_unlock(&pssense->controller_thread);
 
 				next_output_ns = next_output_ns + pcm_haptics_period_ns;

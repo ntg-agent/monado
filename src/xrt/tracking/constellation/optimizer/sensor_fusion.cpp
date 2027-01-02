@@ -61,6 +61,30 @@ using Eigen::VectorXd;
 //! Ceres hands its jacobian blocks out row-major, which is not Eigen's default for a dynamically sized matrix.
 typedef Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> RowMajorMatrixXd;
 
+//! Blobs of at least this many pixels get the full @ref kBlobPositionSigmaPixels.
+constexpr double kFullSigmaBlobAreaPixels = 60.0;
+
+//! The tightest sigma a small blob can get.
+constexpr double kMinBlobPositionSigmaPixels = 0.05;
+
+/*!
+ * Scales the blob noise down with its area. Small blobs are far away, where the camera barely sees depth and an
+ * overconfident IMU would otherwise let the device drift along the view axis.
+ */
+float
+blobPositionSigmaPixels(const t_blob &blob)
+{
+	// Not every blob source fills these in, and the area can't be recovered without them.
+	if (blob.brightness <= 0.0f || blob.greysum <= 0.0f) {
+		return kBlobPositionSigmaPixels;
+	}
+
+	const double area = blob.greysum / blob.brightness;
+	return std::clamp(kBlobPositionSigmaPixels * area / kFullSigmaBlobAreaPixels, //
+	                  kMinBlobPositionSigmaPixels,                                //
+	                  kBlobPositionSigmaPixels);
+}
+
 bool
 constructObservation(SensorFusion *fusion,
                      const constellation::CameraSample &sample,
@@ -91,6 +115,7 @@ constructObservation(SensorFusion *fusion,
 	    .prefer_pnp_seed = prefer_pnp_seed,
 	    .points2d = {},
 	    .points3d = {},
+	    .sigmas_px = {},
 	    .num_points = 0,
 	};
 
@@ -119,6 +144,7 @@ constructObservation(SensorFusion *fusion,
 
 			out_observation.points3d[out_observation.num_points] =
 			    t_constellation_tracker_led_get_point(&led_model->leds[led_idx]);
+			out_observation.sigmas_px[out_observation.num_points] = blobPositionSigmaPixels(blob);
 			out_observation.num_points += 1;
 		}
 	}
@@ -1866,7 +1892,8 @@ struct SensorFusionProblem
 				        anchorJacobians(                            //
 				            new FixedCameraObservationCostFunction( //
 				                new FixedCameraObservationCostFunctor(
-				                    camera.params, cameraObservationLeds(observation),
+				                    camera.params,
+				                    cameraObservationLeds(observation, observation.sigmas_px),
 				                    observation.Tcv_world_cam),
 				                num_residuals), //
 				            {{keyframe_block.anchorData(), &this->pose_with_velocity_manifold}}),
@@ -2531,9 +2558,7 @@ DeviceGravityHistory::reset()
 {
 	std::lock_guard<os::Mutex> lock{this->lock};
 
-	this->first_sample = 0;
-	this->last_sample = 0;
-	this->entries.clear();
+	// The filter only runs on the IMU, clearing old data would leave nothing to reject bad poses with.
 	this->first_solve_ns = 0;
 	this->latest_solve_ns = 0;
 }
@@ -3228,7 +3253,7 @@ SensorFusion::resetLocked()
 	         stored.gyro_bias.y, stored.gyro_bias.z);
 
 	// The solved biases are gone, and so is any reason to trust the fused orientation.
-	this->gravity.setImuCalibration(this->device.getLatestImuCalibration());
+	this->gravity.setImuCalibration(this->device.stored_imu_calibration);
 	this->gravity.reset();
 }
 
@@ -3664,10 +3689,11 @@ SensorFusion::tickLocked(bool have_new_input)
 		    .covariance = keyframe.device.covariance,
 		};
 
-		this->gravity.setImuCalibration(this->device.latest_solve->imu_calibration);
-		this->gravity.setSolve(keyframe.timestamp_ns);
-
 		this->updateStoredImuBiasLocked();
+
+		// A young solve's bias can still swing, so the gravity filter only gets the settled calibration.
+		this->gravity.setImuCalibration(this->device.stored_imu_calibration);
+		this->gravity.setSolve(keyframe.timestamp_ns);
 
 		/*
 		 * Restart dead reckoning from this solve, carried forward to the newest IMU sample. That integrates the

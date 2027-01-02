@@ -69,14 +69,14 @@ struct wmr_source
 
 	// Sinks (head tracking)
 	struct xrt_frame_sink cam_sinks[XRT_TRACKING_MAX_FRAME_SOURCES]; //!< Intermediate sinks for camera frames
-	struct xrt_imu_sink imu_sinks[XRT_TRACKING_MAX_IMUS];            //!< Intermediate sink for IMU samples
+	struct xrt_imu_sink imu_sinks[WMR_IMU_COUNT];                    //!< Intermediate sink for IMU samples
 	struct xrt_slam_sinks in_sinks;  //!< Pointers to intermediate sinks (SLAM and controller)
 	struct xrt_slam_sinks out_sinks; //!< Pointers to downstream sinks (only SLAM)
 
 	// UI Sinks (head tracking)
 	struct u_sink_debug ui_cam_sinks[XRT_TRACKING_MAX_FRAME_SOURCES]; //!< Sink to display camera frames in UI
-	struct m_ff_vec3_f32 *gyro_ffs[XRT_TRACKING_MAX_IMUS];            //!< Queue of gyroscope data to display in UI
-	struct m_ff_vec3_f32 *accel_ffs[XRT_TRACKING_MAX_IMUS]; //!< Queue of accelerometer data to display in UI
+	struct m_ff_vec3_f32 *gyro_ffs[WMR_IMU_COUNT];                    //!< Queue of gyroscope data to display in UI
+	struct m_ff_vec3_f32 *accel_ffs[WMR_IMU_COUNT]; //!< Queue of accelerometer data to display in UI
 
 	bool is_running;              //!< Whether the device is streaming
 	bool first_imu_received;      //!< Don't send frames until first IMU sample
@@ -162,12 +162,12 @@ void (*receive_cam[XRT_TRACKING_MAX_FRAME_SOURCES])(struct xrt_frame_sink *, str
 		xrt_sink_push_imu(ws->euroc_recorder->imus[imu_id], s);                                                \
 	}
 
-XRT_TRACKING_FOR_EACH_IMU(DEFINE_RECEIVE_IMU)
+WMR_FOR_EACH_IMU(DEFINE_RECEIVE_IMU)
 
 #define USE_RECEIVE_IMU(imu_id) receive_imu##imu_id,
 
-void (*receive_imu[XRT_TRACKING_MAX_IMUS])(struct xrt_imu_sink *,
-                                           struct xrt_imu_sample *) = {XRT_TRACKING_FOR_EACH_IMU(USE_RECEIVE_IMU)};
+void (*receive_imu[WMR_IMU_COUNT])(struct xrt_imu_sink *,
+                                   struct xrt_imu_sample *) = {WMR_FOR_EACH_IMU(USE_RECEIVE_IMU)};
 
 /*
  *
@@ -309,7 +309,7 @@ wmr_source_node_destroy(struct xrt_frame_node *node)
 	for (int i = 0; i < ws->config.sinks_count; i++) {
 		u_sink_debug_destroy(&ws->ui_cam_sinks[i]);
 	}
-	for (int i = 0; i < XRT_TRACKING_MAX_IMUS; i++) {
+	for (int i = 0; i < WMR_IMU_COUNT; i++) {
 		m_ff_vec3_f32_free(&ws->gyro_ffs[i]);
 		m_ff_vec3_f32_free(&ws->accel_ffs[i]);
 	}
@@ -352,7 +352,7 @@ wmr_source_create(struct xrt_frame_context *xfctx, struct xrt_prober_device *dev
 	for (int i = 0; i < XRT_TRACKING_MAX_FRAME_SOURCES; i++) {
 		ws->cam_sinks[i].push_frame = receive_cam[i];
 	}
-	for (int i = 0; i < XRT_TRACKING_MAX_IMUS; i++) {
+	for (int i = 0; i < WMR_IMU_COUNT; i++) {
 		ws->imu_sinks[i].push_imu = receive_imu[i];
 	}
 
@@ -360,8 +360,8 @@ wmr_source_create(struct xrt_frame_context *xfctx, struct xrt_prober_device *dev
 	for (int i = 0; i < cfg.sinks_count; i++) {
 		ws->in_sinks.cams[i] = &ws->cam_sinks[i];
 	}
-	ws->in_sinks.imu_count = XRT_TRACKING_MAX_IMUS;
-	for (int i = 0; i < XRT_TRACKING_MAX_IMUS; i++) {
+	ws->in_sinks.imu_count = WMR_IMU_COUNT;
+	for (int i = 0; i < WMR_IMU_COUNT; i++) {
 		ws->in_sinks.imus[i] = &ws->imu_sinks[i];
 	}
 
@@ -379,7 +379,7 @@ wmr_source_create(struct xrt_frame_context *xfctx, struct xrt_prober_device *dev
 
 	struct euroc_recorder_settings euroc_settings = {
 	    .cam_count = (uint32_t)cfg.sinks_count,
-	    .imu_count = XRT_TRACKING_MAX_IMUS,
+	    .imu_count = WMR_IMU_COUNT,
 	};
 	ws->euroc_recorder = euroc_recorder_create(xfctx, &euroc_settings);
 
@@ -387,14 +387,14 @@ wmr_source_create(struct xrt_frame_context *xfctx, struct xrt_prober_device *dev
 	for (int i = 0; i < cfg.sinks_count; i++) {
 		u_sink_debug_init(&ws->ui_cam_sinks[i]);
 	}
-	for (int i = 0; i < XRT_TRACKING_MAX_IMUS; i++) {
+	for (int i = 0; i < WMR_IMU_COUNT; i++) {
 		m_ff_vec3_f32_alloc(&ws->gyro_ffs[i], 1000);
 		m_ff_vec3_f32_alloc(&ws->accel_ffs[i], 1000);
 	}
 	u_var_add_root(ws, WMR_SOURCE_STR, false);
 	euroc_recorder_add_ui(ws->euroc_recorder, ws, "");
 	u_var_add_log_level(ws, &ws->log_level, "Log Level");
-	for (int i = 0; i < XRT_TRACKING_MAX_IMUS; i++) {
+	for (int i = 0; i < WMR_IMU_COUNT; i++) {
 		char glabel[] = "Gyroscope NNNNNNNNNNN";
 		char alabel[] = "Accelerometer NNNNNNNNNNN";
 		(void)snprintf(glabel, sizeof(glabel), "Gyroscope %d", i);

@@ -15,8 +15,8 @@
 #define XRT_TRACKING_MAX_FRAME_SOURCES 8
 #define XRT_TRACKING_FOR_EACH_FRAME_SOURCE(_) _(0) _(1) _(2) _(3) _(4) _(5) _(6) _(7)
 
-#define XRT_TRACKING_MAX_IMUS 3
-#define XRT_TRACKING_FOR_EACH_IMU(_) _(0) _(1) _(2)
+#define XRT_TRACKING_MAX_IMUS 5
+#define XRT_TRACKING_FOR_EACH_IMU(_) _(0) _(1) _(2) _(3) _(4)
 
 #define XRT_TRACKING_MAX_MASK_SINKS 2
 #define XRT_TRACKING_FOR_EACH_MASK_SINK(_) _(0) _(1)
