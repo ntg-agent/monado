@@ -1144,13 +1144,17 @@ Camera::processSampleFast(CameraSample &sample)
 			}
 		}
 
-		if (Tcv_cam_device_last_known.has_value() &&               //
-		    this->tryDevicePose(device,                            //
-		                        sample,                            //
-		                        device_state,                      //
-		                        true,                              // need_matching_ids
-		                        Tcv_cam_device_predicted,          //
-		                        Tcv_cam_device_last_known.value(), //
+		// The last known pose can be arbitrarily old, so it also has to agree with the IMU's gravity.
+		if (Tcv_cam_device_last_known.has_value() &&                 //
+		    device->gravityAgrees(sample,                            //
+		                          Tcv_cam_device_last_known.value(), //
+		                          DEG_TO_RAD(15)) &&                 //
+		    this->tryDevicePose(device,                              //
+		                        sample,                              //
+		                        device_state,                        //
+		                        true,                                // need_matching_ids
+		                        Tcv_cam_device_predicted,            //
+		                        Tcv_cam_device_last_known.value(),   //
 		                        T_CONSTELLATION_SOLVE_TYPE_LAST_KNOWN_POSE)) {
 			CT_DEBUG(tracker, "Fast processing for device %d succeeded with last known pose", device->id);
 
