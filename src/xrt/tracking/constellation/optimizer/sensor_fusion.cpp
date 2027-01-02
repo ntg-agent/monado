@@ -2531,9 +2531,7 @@ DeviceGravityHistory::reset()
 {
 	std::lock_guard<os::Mutex> lock{this->lock};
 
-	this->first_sample = 0;
-	this->last_sample = 0;
-	this->entries.clear();
+	// The filter only runs on the IMU, clearing old data would leave nothing to reject bad poses with.
 	this->first_solve_ns = 0;
 	this->latest_solve_ns = 0;
 }
@@ -3228,7 +3226,7 @@ SensorFusion::resetLocked()
 	         stored.gyro_bias.y, stored.gyro_bias.z);
 
 	// The solved biases are gone, and so is any reason to trust the fused orientation.
-	this->gravity.setImuCalibration(this->device.getLatestImuCalibration());
+	this->gravity.setImuCalibration(this->device.stored_imu_calibration);
 	this->gravity.reset();
 }
 
@@ -3664,10 +3662,11 @@ SensorFusion::tickLocked(bool have_new_input)
 		    .covariance = keyframe.device.covariance,
 		};
 
-		this->gravity.setImuCalibration(this->device.latest_solve->imu_calibration);
-		this->gravity.setSolve(keyframe.timestamp_ns);
-
 		this->updateStoredImuBiasLocked();
+
+		// A young solve's bias can still swing, so the gravity filter only gets the settled calibration.
+		this->gravity.setImuCalibration(this->device.stored_imu_calibration);
+		this->gravity.setSolve(keyframe.timestamp_ns);
 
 		/*
 		 * Restart dead reckoning from this solve, carried forward to the newest IMU sample. That integrates the

@@ -262,7 +262,7 @@ public: // Fields
 	mutable os::Mutex lock;
 	auxiliary::util::HistoryBuffer<Entry, kMaxEntries> entries{};
 
-	//! The latest solved IMU calibration, so the filter runs on calibrated samples.
+	//! The latest settled IMU calibration, so the filter runs on calibrated samples.
 	DeviceImuCalibration imu_calibration{};
 
 	//! The first and latest solve since the fusion was last reset, 0 when there hasn't been one.
@@ -274,6 +274,7 @@ public: // Methods
 	void
 	handle(const xrt_imu_sample &cv_sample);
 
+	//! Forgets the solves for when the fusion resets, the gravity filter keeps running.
 	void
 	reset();
 
